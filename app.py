@@ -3,14 +3,19 @@ from werkzeug.utils import secure_filename
 from PIL import Image
 import cv2
 import os
+import secrets
 import numpy as np
 
 app = Flask(__name__)
-app.secret_key = "your_secret_key" 
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config['UPLOAD_FOLDER'] = os.path.join(os.getcwd(), 'uploads')  
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  
 app.config['SHARPNESS_THRESHOLD'] = 50.0  
 app.config['PROCESSED_FOLDER'] = os.path.join(os.getcwd(), 'processed')  
+
+for directory in ('UPLOAD_FOLDER', 'PROCESSED_FOLDER'):
+    os.makedirs(app.config[directory], exist_ok=True)
+
 
 @app.route('/uploads/<filename>', endpoint='uploads')
 def uploaded_file(filename):
@@ -92,24 +97,23 @@ def detect_and_circle_filters(image):
     }
 
     detected_filters = []
-    filtered_area = 0
-    color = (0, 255, 0)
+    # A pixel may belong to several overlapping HSV ranges. Count it once.
+    covered = np.zeros((height, width), dtype=bool)
+    min_pixels = max(2, int(np.ceil(total_area * 0.01)))
+    for name, (low, high) in filter_thresholds.items():
+        mask = cv2.inRange(hsv_image, np.array(low), np.array(high))
+        if cv2.countNonZero(mask) < min_pixels:
+            continue
+        detected_filters.append(name)
+        covered |= mask != 0
 
-    for filter_name, (lower_thresh, upper_thresh) in filter_thresholds.items():
-        mask = cv2.inRange(hsv_image, np.array(lower_thresh), np.array(upper_thresh))
-        area = cv2.countNonZero(mask)
-        
-        if area > 0:
-            detected_filters.append(filter_name)
-            filtered_area += area
+    contours, _ = cv2.findContours(covered.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        (x, y), radius = cv2.minEnclosingCircle(contour)
+        cv2.circle(image, (int(x), int(y)), int(radius), (0, 255, 0), 2)
 
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for contour in contours:
-                (x, y), radius = cv2.minEnclosingCircle(contour)
-                center = (int(x), int(y))
-                cv2.circle(image, center, int(radius), color, 2)
-
-    filter_percentage = (filtered_area / total_area) * 100 if total_area > 0 else 0
+    filter_percentage = float(covered.mean() * 100) if total_area else 0.0
     return image, detected_filters, filter_percentage
 
 @app.route('/')
@@ -126,11 +130,17 @@ def upload_file():
         file = request.files['file']
 
         if file and file.filename != '':
-            filename = secure_filename(file.filename)
+            name = secure_filename(file.filename)
+            if not name or os.path.splitext(name)[1].lower() not in {'.png', '.jpg', '.jpeg', '.webp'}:
+                return 'Choose a PNG, JPEG or WebP image.', 400
+            filename = secrets.token_hex(12) + os.path.splitext(name)[1].lower()
             file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
             file.save(file_path)
 
             image = cv2.imread(file_path)
+            if image is None:
+                os.remove(file_path)
+                return 'The uploaded image could not be decoded.', 400
             processed_image, detected_filters, filter_percentage = detect_and_circle_filters(image)
 
             processed_image = cv2.resize(processed_image, (640, 480))
@@ -151,8 +161,4 @@ def upload_file():
     return render_template('index2.html') 
 
 if __name__ == '__main__':
-    if not os.path.exists(app.config['UPLOAD_FOLDER']):
-        os.makedirs(app.config['UPLOAD_FOLDER'])
-    if not os.path.exists(app.config['PROCESSED_FOLDER']):
-        os.makedirs(app.config['PROCESSED_FOLDER'])
-    app.run(debug=True)
+    app.run()
